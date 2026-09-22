@@ -1,12 +1,20 @@
-// scanner.js (FULL REPLACE)
+// scanner.js — FULL REPLACE
+// Repeated reading of the SAME QR is allowed after the code has left the frame.
+// Server remains the authority for "Пропустити" / "Вже використано".
 
 const LS_SECRET_KEY = "va_scanner_secret_v1";
 
 let cfg = null;
 let qr = null;
+
+// Camera anti-repeat is NOT a ticket-use register.
+// An accepted QR can be scanned again when it has been out of the camera
+// for a short, continuous interval; the second request goes to the server.
 let lastQr = "";
-let cooldownMs = 1400;
-let lastScanAt = 0;
+let qrMissingSince = 0;
+let sameQrRearmed = false;
+let scanBusy = false;
+const SAME_QR_ABSENCE_MS = 700;
 
 // --- Sound (WebAudio) ---
 let audioCtx = null;
@@ -198,31 +206,59 @@ async function sendToServer(qr_payload) {
     await soundBad();
     return;
   }
-  
+
   const at = data?.checked_in_at || data?.ticket?.checked_in_at || "";
   const seat = data?.ticket?.seat_label ? `Місце: ${data.ticket.seat_label}` : "";
   setStatus("ok", "Пропустити", [seat, at ? `Погашено: ${at}` : ""].filter(Boolean).join(" • "), qr_payload);
   await soundOk();
 }
 
-async function onScanSuccess(decodedText) {
-  await ensureAudio();
+// Called by html5-qrcode on frames where it cannot decode a QR.
+// This is how we establish that the previously accepted QR LEFT the camera.
+// We do not re-query the server just because the same code remains in view.
+function onScanFailure() {
+  if (!lastQr || sameQrRearmed) return;
 
   const now = Date.now();
-  if (now - lastScanAt < cooldownMs) return;
-  lastScanAt = now;
+  if (!qrMissingSince) qrMissingSince = now;
 
+  if (now - qrMissingSince >= SAME_QR_ABSENCE_MS) {
+    sameQrRearmed = true;
+  }
+}
+
+async function onScanSuccess(decodedText) {
   const text = normalizeQr(decodedText);
   if (!text) return;
 
-  if (text === lastQr) return;
-  lastQr = text;
+  // Any successfully decoded QR interrupts the continuous absence interval.
+  // Do this before the async network request to avoid overlapping scans.
+  qrMissingSince = 0;
 
+  if (scanBusy) return;
+
+  // A continuously visible code is reported only once. The SAME QR is
+  // accepted again after it has been absent for ~700 ms (no other QR needed).
+  if (text === lastQr && !sameQrRearmed) return;
+
+  lastQr = text;
+  sameQrRearmed = false;
+  scanBusy = true;
   $("stQr").textContent = text;
 
   try {
+    await ensureAudio();
     await sendToServer(text);
-  } catch {
+  } catch (e) {
+    // sendToServer itself displays e.g. "Потрібен secret". Preserve it.
+    if (e?.message !== "secret required") {
+      console.error("Scanner request failed", e);
+      setStatus("bad", "Помилка з'єднання", String(e?.message || e), text);
+      await soundBad();
+      vibrateBad();
+    }
+  } finally {
+    scanBusy = false;
   }
 }
 
@@ -233,6 +269,12 @@ async function start() {
     await ensureAudio();
     await unlockAudio();
 
+    // Reset the *camera* anti-repeat state on a new scanning session.
+    // Ticket use is still determined exclusively by the server.
+    lastQr = "";
+    qrMissingSince = 0;
+    sameQrRearmed = false;
+
     const readerId = "reader";
     qr = new Html5Qrcode(readerId);
 
@@ -240,6 +282,7 @@ async function start() {
       { facingMode: "environment" },
       { fps: 12, qrbox: { width: 280, height: 280 }, disableFlip: false },
       onScanSuccess,
+      onScanFailure,
     );
 
     $("btnStop").disabled = false;
