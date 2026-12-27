@@ -208,7 +208,14 @@ async function sendToServer(qr_payload) {
   }
 
   const at = data?.checked_in_at || data?.ticket?.checked_in_at || "";
-  const seat = data?.ticket?.seat_label ? `Місце: ${data.ticket.seat_label}` : "";
+  
+  const rawSeat = String(data?.ticket?.seat_label || "").trim();
+const box = /^L([ab])0-M(\d+)$/i.exec(rawSeat);
+
+const seat = box
+  ? `Ложа ${box[1].toLowerCase() === "a" ? "А" : "Б"}, місце ${box[2]}`
+  : rawSeat ? `Місце: ${rawSeat}` : "";
+  
   setStatus("ok", "Пропустити", [seat, at ? `Погашено: ${at}` : ""].filter(Boolean).join(" • "), qr_payload);
   await soundOk();
 }
